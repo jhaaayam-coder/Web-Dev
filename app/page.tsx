@@ -1,0 +1,408 @@
+"use client";
+import { useState, useEffect, useRef } from "react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Layers,
+  Link2,
+  ScanSearch,
+  ShieldCheck,
+} from "lucide-react";
+import Guide from "./Signal";
+import ScanGlobe from "./ScanGlobe";
+import Report, { type Result } from "./Report";
+import dynamic from "next/dynamic";
+import type { Tool } from "./Tools";
+import { identify, type Candidate } from "./indicators";
+
+const Tools = dynamic(() => import("./Tools"));
+
+// Animate the placeholder only. The input's value and accessible name remain stable.
+const hints = ["domain", "IP address", "URL", "file hash"];
+function useHint(active: boolean) {
+  const [hint, setHint] = useState("Check domain");
+  useEffect(() => {
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    let timer: number;
+    function start() {
+      clearTimeout(timer);
+      setHint("Check domain");
+      if (reduced.matches || !active) return;
+      let index = 0,
+        length = hints[0].length,
+        deleting = true;
+      function tick() {
+        length += deleting ? -1 : 1;
+        setHint("Check " + hints[index].slice(0, length));
+        let delay = deleting ? 53 : 90;
+        if (!length) {
+          index = (index + 1) % hints.length;
+          deleting = false;
+          delay = 190;
+        } else if (length === hints[index].length) {
+          deleting = true;
+          delay = 1750;
+        }
+        timer = window.setTimeout(tick, delay);
+      }
+      timer = window.setTimeout(tick, 1750);
+    }
+    start();
+    reduced.addEventListener("change", start);
+    return () => {
+      clearTimeout(timer);
+      reduced.removeEventListener("change", start);
+    };
+  }, [active]);
+  return hint;
+}
+
+type Scan = { target: string; providers: string[] };
+
+function Scanning({ scan, back }: { scan: Scan; back: () => void }) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const start = performance.now();
+    const timer = window.setInterval(() => {
+      setSeconds(Math.floor((performance.now() - start) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return (
+    <article className="scanning">
+      <button className="scanBack" onClick={back}>
+        <ArrowLeft size={16} /> Back
+      </button>
+      <section className="scanStage" role="status">
+        <ScanGlobe />
+        <h1 className={scan.target.length > 32 ? "digest" : undefined}>
+          {scan.target}
+        </h1>
+        <p className="scanStatusPill">
+          <span className="heroBadgeDot" aria-hidden="true" />
+          <span>Scanning for threats…</span>
+          <time aria-hidden="true">{seconds}s</time>
+        </p>
+        {scan.providers.length > 0 && (
+          <div className="scanProviders">
+            {scan.providers.map((provider) => (
+              <span className="providerTag" key={provider}>
+                {provider}
+              </span>
+            ))}
+          </div>
+        )}
+      </section>
+    </article>
+  );
+}
+
+const toolMeta: { name: Tool; desc: string; icon: typeof Layers }[] = [
+  {
+    name: "Bulk check",
+    desc: "Upload CSV, TXT or LOG lists up to 500 indicators",
+    icon: Layers,
+  },
+  {
+    name: "Extract IOCs",
+    desc: "Pull hosts, IPs and SHA-256 hashes from raw text",
+    icon: ScanSearch,
+  },
+];
+
+export default function Page() {
+  const [tool, setTool] = useState<Tool | null>(null);
+  const [feeds, setFeeds] = useState(false);
+  const [input, setInput] = useState("");
+  const [focused, setFocused] = useState(false);
+  const [routes, setRoutes] = useState<Record<string, string[]>>({});
+  const [error, setError] = useState("");
+  const [scan, setScan] = useState<Scan | null>(null);
+  const busy = !!scan;
+  const [result, setResult] = useState<Result | null>(null);
+  const hint = useHint(!tool && !focused && !input && !result && !busy);
+  const detected = input.trim() ? identify(input.trim()) : null;
+  const ref = useRef<HTMLInputElement>(null),
+    seq = useRef(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/config", { signal: controller.signal })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((config) => {
+        if (config?.live) {
+          setRoutes(config.routes);
+          setFeeds(!!config.feeds);
+        }
+      })
+      .catch(() => {}); // Retry on submission if startup is slow.
+    return () => controller.abort();
+  }, []);
+
+  function reset() {
+    setTool(null);
+    seq.current++;
+    setScan(null);
+
+    setInput("");
+    setError("");
+    setResult(null);
+  }
+  async function run({ value: target, kind }: Candidate) {
+    const ticket = ++seq.current;
+    setScan({
+      target,
+      providers: routes[kind] ?? [],
+    });
+    window.scrollTo(0, 0);
+    setError("");
+    setResult(null);
+    try {
+      let recipients = routes[kind];
+      if (!recipients) {
+        const config = await fetch("/api/config");
+        if (!config.ok)
+          throw Error("Live checks unavailable. Refresh to retry.");
+        const data = await config.json();
+        if (ticket !== seq.current) return;
+        if (!data.live) throw Error("Live checks are unavailable.");
+        setRoutes(data.routes);
+        setFeeds(!!data.feeds);
+        recipients = data.routes[kind];
+        setScan((s) => s && { ...s, providers: recipients ?? [] });
+      }
+      if (!recipients?.length)
+        throw Error("No providers available for this indicator.");
+      const response = await fetch("/api/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ value: target, recipients }),
+        signal: AbortSignal.timeout(20000),
+      });
+      if (response.status === 429) {
+        const wait = response.headers.get("Retry-After");
+        throw Error(
+          wait
+            ? `Another check just started. Try again in ${wait} seconds.`
+            : "Daily check limit reached. Try again after midnight UTC.",
+        );
+      }
+      if (!response.ok)
+        throw Error(
+          response.status === 400
+            ? "Only a public host or SHA-256 is eligible."
+            : "Check unavailable. Try again later.",
+        );
+      const data = await response.json();
+      if (ticket === seq.current) {
+        setResult(data);
+        window.scrollTo(0, 0);
+      }
+    } catch (e) {
+      if (ticket === seq.current)
+        setError(e instanceof Error ? e.message : "Check unavailable");
+    } finally {
+      if (ticket === seq.current) setScan(null);
+    }
+  }
+  function submit() {
+    if (busy) return;
+    const v = input.trim();
+    if (!v) return setError("Enter a URL, domain, IP address or SHA-256 hash.");
+    const item = identify(v);
+    if (!item)
+      return setError(
+        "Use a public domain, IP, HTTP(S) link without credentials or SHA-256 hash.",
+      );
+    return run(item);
+  }
+  return (
+    <>
+      <header>
+        <div className="wrap nav">
+          <button
+            className="brand"
+            aria-label="TrustIssues"
+            onClick={() => reset()}
+          >
+            <span className="brandMark" aria-hidden="true">
+              <ShieldCheck size={19} />
+            </span>
+            <span className="brandText">TrustIssues</span>
+          </button>
+          <div className="navRight">
+            <nav className="navTabs" aria-label="Workspace mode">
+              <button
+                className={"navTab" + (!tool ? " active" : "")}
+                onClick={() => {
+                  reset();
+                  window.scrollTo(0, 0);
+                }}
+              >
+                Single check
+              </button>
+              {toolMeta.map(({ name }) => (
+                <button
+                  key={name}
+                  className={"navTab" + (tool === name ? " active" : "")}
+                  onClick={() => {
+                    reset();
+                    setTool(name);
+                    window.scrollTo(0, 0);
+                  }}
+                >
+                  {name}
+                </button>
+              ))}
+            </nav>
+            <a
+              className="githubLink"
+              href="https://github.com/shubhamrawat-gh/Trust-Issues"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Open TrustIssues on GitHub in a new tab"
+              title="View on GitHub"
+            >
+              <img src="/github.svg" width="20" height="20" alt="" />
+            </a>
+          </div>
+        </div>
+      </header>
+      <main className={result || scan || tool ? "wrap" : undefined}>
+        {tool ? (
+          <Tools
+            key={tool}
+            mode={tool}
+            feeds={feeds}
+            routes={routes}
+            back={reset}
+          />
+        ) : scan ? (
+          <Scanning scan={scan} back={reset} />
+        ) : result ? (
+          <Report
+            r={result}
+            url={/^https?:/i.test(input.trim())}
+            clear={() => {
+              reset();
+              window.scrollTo(0, 0);
+              requestAnimationFrame(() =>
+                ref.current?.focus({ preventScroll: true }),
+              );
+            }}
+          />
+        ) : (
+          <>
+            <section className="wrap hero">
+              <article>
+                <div className="heroBadge">
+                  <span className="heroBadgeDot" aria-hidden="true" />
+                  Zero-click threat intelligence · Safe inspection
+                </div>
+                <h1>
+                  Check a suspicious
+                  <br />
+                  link or address.
+                </h1>
+                <p className="intro">
+                  Review threat reports for a URL, domain, IP address or file
+                  hash without opening the destination.
+                </p>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (
+                      !window.matchMedia("(prefers-reduced-motion: reduce)")
+                        .matches
+                    ) {
+                      const button = e.currentTarget.querySelector("button");
+                      button?.animate(
+                        [
+                          { transform: "scale(.94)" },
+                          { transform: "scale(1.035)", offset: 0.6 },
+                          { transform: "scale(1)" },
+                        ],
+                        { duration: 270, easing: "ease-out" },
+                      );
+                      button?.querySelector("svg")?.animate(
+                        [
+                          { transform: "translateX(0)" },
+                          {
+                            transform: "translateX(7px)",
+                            opacity: 0,
+                            offset: 0.4,
+                          },
+                          {
+                            transform: "translateX(-6px)",
+                            opacity: 0,
+                            offset: 0.41,
+                          },
+                          { transform: "translateX(0)" },
+                        ],
+                        { duration: 260 },
+                      );
+                    }
+                    submit();
+                  }}
+                >
+                  <div className="entry">
+                    <Link2 size={21} />
+                    <input
+                      autoComplete="off"
+                      spellCheck={false}
+                      ref={ref}
+                      aria-label="URL, domain, IP address or file hash"
+                      placeholder={focused ? "Paste an indicator" : hint}
+                      onFocus={() => setFocused(true)}
+                      onBlur={() => setFocused(false)}
+                      value={input}
+                      onChange={(e) => {
+                        setInput(e.target.value);
+                        setError("");
+                      }}
+                    />
+                    {detected && (
+                      <span className="kindBadge">{detected.type}</span>
+                    )}
+                    <button className="black">
+                      Check
+                      <ArrowRight size={18} />
+                    </button>
+                  </div>
+                  {error && (
+                    <p className="warn" role="alert">
+                      {error}
+                    </p>
+                  )}
+                </form>
+                <nav className="toolCards" aria-label="Investigation tools">
+                  {toolMeta.map(({ name, desc, icon: Icon }) => (
+                    <button
+                      key={name}
+                      className="toolCard"
+                      onClick={() => {
+                        reset();
+                        setTool(name);
+                        window.scrollTo(0, 0);
+                      }}
+                    >
+                      <span className="toolCardIcon" aria-hidden="true">
+                        <Icon size={20} />
+                      </span>
+                      <span className="toolCardBody">
+                        <strong>{name}</strong>
+                        <span>{desc}</span>
+                      </span>
+                      <ArrowRight size={16} className="toolCardArrow" />
+                    </button>
+                  ))}
+                </nav>
+              </article>
+            </section>
+            <Guide routes={routes} feeds={feeds} />
+          </>
+        )}
+      </main>
+    </>
+  );
+}
